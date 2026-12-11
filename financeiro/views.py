@@ -873,15 +873,154 @@ def relatorio_contas(request):
         'status_filtro': status
     })
 
+def _seg_dre(codigo):
+    """Divide o código da conta em segmentos (ex: '01.01.004' -> ['01','01','004'])."""
+    return [s for s in (codigo or '').split('.') if s]
+
+
+def _fmt_brl(valor, absolutizar=False):
+    """Formata no padrão da moeda: R$ 1.234,56 / -R$ 1.234,56 (estilo do demonstrativo)."""
+    v = abs(valor) if absolutizar else valor
+    texto = number_format(v, decimal_pos=2)
+    return f"-R$ {texto}" if v < 0 else f"R$ {texto}"
+
+
+def _linhas_dre(tipo, planos, movimentos, total):
+    """
+    Monta as linhas do DRE analítico no estilo do demonstrativo:
+    banda da seção (RECEITAS/DESPESAS), grupos e contas com indentação,
+    seguindo a hierarquia dos códigos do plano de contas.
+
+    - tipo: 'C' (receitas) ou 'D' (despesas)
+    - planos: lista de PlanoDeContas da seção (ordenada por código)
+    - movimentos: dict plano_id -> soma dos lançamentos no período
+    - total: soma geral da seção (banda raiz)
+    """
+    secao = 'RECEITAS' if tipo == 'C' else 'DESPESAS'
+    absolutizar = (tipo == 'D')  # despesas são exibidas como positivas (estilo do PDF)
+
+    infos = []
+    for p in planos:
+        segs = _seg_dre(p.codigo)
+        infos.append({
+            'id': p.id, 'codigo': p.codigo or '', 'nome': p.nome,
+            'segs': segs, 'mov': movimentos.get(p.id, Decimal('0')),
+        })
+
+    def tem_descendente(info):
+        return any(
+            o is not info
+            and len(o['segs']) > len(info['segs'])
+            and o['segs'][:len(info['segs'])] == info['segs']
+            for o in infos
+        )
+
+    def prefixo_de(info):
+        # '01.01.000' representa o grupo '01.01'; '01.00.000' representa '01'
+        segs = list(info['segs'])
+        while len(segs) > 1 and set(segs[-1]) == {'0'}:
+            segs.pop()
+        return segs
+
+    for info in infos:
+        segs = info['segs']
+        info['grupo'] = bool(segs) and (
+            tem_descendente(info)
+            or (len(segs) >= 2 and set(segs[-1]) == {'0'})
+        )
+        info['chave'] = tuple(prefixo_de(info)) if info['grupo'] else tuple(segs)
+
+    # Representante de cada prefixo de grupo (prefere o código mais curto)
+    reps = {}
+    for info in infos:
+        if not info['grupo']:
+            continue
+        atual = reps.get(info['chave'])
+        if atual is None or len(info['segs']) < len(atual['segs']):
+            reps[info['chave']] = info
+
+    # --- Banda raiz da seção (RECEITAS / DESPESAS) ---
+    codigos = [i for i in infos if i['segs']]
+    primeiro = codigos[0]['segs'][0] if codigos else None
+    uniforme = bool(primeiro) and all(i['segs'][0] == primeiro for i in codigos)
+    rep_banda = reps.get((primeiro,)) if uniforme else None
+    if not uniforme:
+        banda_codigo = ''
+    elif rep_banda:
+        banda_codigo = rep_banda['codigo']
+    else:
+        banda_codigo = primeiro or ''
+
+    consumidos = set()
+    if rep_banda:
+        consumidos.add(rep_banda['id'])
+
+    def nivel_de(chave):
+        """Filho direto da banda = 1; desce 1 nível para cada grupo ancestral existente."""
+        n = 1
+        for k, rep in reps.items():
+            if k == chave or rep is rep_banda:
+                continue
+            if len(k) < len(chave) and chave[:len(k)] == k:
+                n += 1
+        return n
+
+    def indent_de(nivel):
+        return 12 + nivel * 18
+
+    corpo = []
+
+    # Grupos (representantes, exceto o da banda que vira a própria banda)
+    for chave, info in reps.items():
+        if info['id'] in consumidos:
+            continue
+        subtotal = sum(
+            (i['mov'] for i in infos if i['segs'][:len(chave)] == list(chave)),
+            Decimal('0'),
+        )
+        nivel = nivel_de(chave)
+        corpo.append({
+            'tipo': 'grupo', 'secao': tipo, 'nivel': nivel,
+            'indent': indent_de(nivel),
+            'codigo': info['codigo'], 'nome': info['nome'],
+            'valor_fmt': _fmt_brl(subtotal, absolutizar=absolutizar),
+        })
+
+    # Contas analíticas (apenas as que tiveram movimento no período)
+    rep_ids = {i['id'] for i in reps.values()}
+    for info in infos:
+        if info['id'] in consumidos or info['id'] in rep_ids:
+            continue
+        if info['mov'] == 0:
+            continue
+        nivel = nivel_de(info['chave'])
+        corpo.append({
+            'tipo': 'conta', 'secao': tipo, 'nivel': nivel,
+            'indent': indent_de(nivel),
+            'codigo': info['codigo'], 'nome': info['nome'],
+            'valor_fmt': _fmt_brl(info['mov'], absolutizar=absolutizar),
+        })
+
+    # Contas sem código ficam no fim da seção
+    corpo.sort(key=lambda r: (r['codigo'] == '', r['codigo']))
+
+    banda = {
+        'tipo': 'band', 'secao': tipo, 'nivel': 0, 'indent': 0,
+        'codigo': banda_codigo, 'nome': secao,
+        'valor_fmt': _fmt_brl(total, absolutizar=absolutizar),
+    }
+    return [banda] + corpo
+
+
 @login_required
 def relatorio_dre(request):
     # 1. Filtros de Data
     hoje = date.today()
     inicio_ano = hoje.replace(month=1, day=1)
-    
+
     data_inicio_str = request.GET.get('data_inicio') or inicio_ano.strftime('%Y-%m-%d')
     data_fim_str = request.GET.get('data_fim') or hoje.strftime('%Y-%m-%d')
-    
+
     data_inicio = parse_date(data_inicio_str)
     data_fim = parse_date(data_fim_str)
 
@@ -892,31 +1031,46 @@ def relatorio_dre(request):
         plano_de_contas__isnull=False
     )
 
-    # 3. Agrupamento (Total por Categoria)
-    from django.db.models import Sum
-    
-    # Receitas
-    receitas = lancamentos.filter(tipo='C').values(
-        'plano_de_contas__codigo', 'plano_de_contas__nome'
-    ).annotate(total=Sum('valor')).order_by('plano_de_contas__codigo')
+    # 3. Soma por plano de contas (separada por tipo do lançamento)
+    movimentos = {'C': {}, 'D': {}}
+    for row in lancamentos.values('plano_de_contas_id', 'tipo').annotate(total=Sum('valor')):
+        movimentos[row['tipo']][row['plano_de_contas_id']] = row['total']
 
     total_receitas = lancamentos.filter(tipo='C').aggregate(Sum('valor'))['valor__sum'] or 0
-
-    # Despesas
-    despesas = lancamentos.filter(tipo='D').values(
-        'plano_de_contas__codigo', 'plano_de_contas__nome'
-    ).annotate(total=Sum('valor')).order_by('plano_de_contas__codigo')
-
     total_despesas = lancamentos.filter(tipo='D').aggregate(Sum('valor'))['valor__sum'] or 0
 
-    # 4. Resultado (Lucro ou Prejuízo)
+    # 4. Planos de contas de cada seção (plano do tipo + planos com movimento na seção)
+    def planos_da_secao(tipo_plano, tipo_lancamento):
+        ids = set(
+            PlanoDeContas.objects.filter(
+                empresa=request.user.empresa, tipo=tipo_plano
+            ).values_list('id', flat=True)
+        )
+        ids |= set(movimentos[tipo_lancamento])
+        if not ids:
+            return []
+        return list(
+            PlanoDeContas.objects.filter(id__in=ids).order_by('codigo', 'nome')
+        )
+
+    # 5. Linhas hierárquicas no estilo do demonstrativo
+    linhas = (
+        _linhas_dre('C', planos_da_secao('R', 'C'), movimentos['C'], total_receitas)
+        + _linhas_dre('D', planos_da_secao('D', 'D'), movimentos['D'], total_despesas)
+    )
+
+    # 6. Resultado (Lucro ou Prejuízo)
     resultado = total_receitas + total_despesas
+    linhas.append({
+        'tipo': 'resultado', 'secao': '', 'nivel': 0, 'indent': 12,
+        'codigo': '', 'nome': 'RESULTADO DO EXERCÍCIO (RECEITAS - DESPESAS)',
+        'valor_fmt': _fmt_brl(resultado),
+    })
 
     return render(request, 'financeiro/relatorio_dre.html', {
         'data_inicio': data_inicio,
         'data_fim': data_fim,
-        'receitas': receitas,
-        'despesas': despesas,
+        'linhas': linhas,
         'total_receitas': total_receitas,
         'total_despesas': total_despesas,
         'resultado': resultado,
