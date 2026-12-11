@@ -143,17 +143,31 @@ class Command(BaseCommand):
                 # Converter código
                 ccCodigo_novo = self.converter_codigo(ccCodigo_antigo)
 
-                # Tratar duplicata específica: 02.01.006 aparece 2x
+                # Tratar duplicatas - gerar código único para a segunda ocorrência
                 if ccCodigo_antigo in visto_codigo_antigo:
-                    if ccCodigo_antigo == '02.01.006':
-                        ccCodigo_novo = '02.001.021'
+                    # Encontrar próximo número disponível para o mesmo prefixo
+                    partes_orig = ccCodigo_antigo.split('.')
+                    prefixo = f"{partes_orig[0]}.{partes_orig[1]}"
+                    # Pegar o terceiro grupo e incrementar
+                    terceiro = int(partes_orig[2])
+                    novo_codigo = None
+                    for incremento in range(1, 100):
+                        tentativa = f"{prefixo}.{terceiro + incremento:03d}"
+                        tentativa_novo = self.converter_codigo(tentativa)
+                        if tentativa_novo not in [c['codigo'] for c in contas_data]:
+                            novo_codigo = tentativa_novo
+                            break
+                    
+                    if novo_codigo:
+                        ccCodigo_novo = novo_codigo
                         self.stdout.write(
                             self.style.WARNING(f'  [DUPLICATA] {ccCodigo_antigo} -> {ccCodigo_novo} | {ccNomPlano}')
                         )
                     else:
                         self.stdout.write(
-                            self.style.WARNING(f'  [AVISO] Duplicata não tratada: {ccCodigo_antigo} | {ccNomPlano}')
+                            self.style.ERROR(f'  [ERRO] Não foi possível gerar código único para {ccCodigo_antigo} | {ccNomPlano}')
                         )
+                        continue
                 else:
                     visto_codigo_antigo.add(ccCodigo_antigo)
 
